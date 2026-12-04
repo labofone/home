@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "_comment": "Capability list for this repository. The harness reads only `items`; keys starting with `_` document the format and are ignored. Keep this file valid JSON so `jq -e . feature_list.json` passes.",
+  "_item_fields": {
+    "id": "required — stable kebab-case identifier; never rename or reuse it",
+    "priority": "required — p1, p2, or p3",
+    "area": "required — a short group such as state, instructions, planning, roles, skills, startup, config, portability, feedback",
+    "title": "required — one sentence naming the capability",
+    "verification": "required — one command that exits 0 only when the capability holds",
+    "status": "required — not_started, in_progress, passing, or blocked",
+    "evidence": "required when status is passing — the date, the command, and its result; otherwise null",
+    "note": "optional — why the item is blocked, or what is missing",
+    "blocked_by": "optional — array of issue numbers that must close first",
+    "issue": "optional — the issue number tracking the capability",
+    "pr": "optional — the pull request number that delivered it"
+  },
+  "_status_rules": {
+    "in_progress": "at most one item",
+    "passing": "the evidence must name a command and its result",
+    "blocked": "name the blocker in note or blocked_by"
+  },
+  "_example_item": {
+    "id": "example-capability",
+    "priority": "p2",
+    "area": "state",
+    "title": "A fresh session can answer where the project stands from PROGRESS.md",
+    "verification": "test -s PROGRESS.md",
+    "status": "not_started",
+    "evidence": null
+  },
+  "items": []
+}
