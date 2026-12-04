@@ -25,6 +25,7 @@ Issue: https://github.com/labofone/home/issues/1
 ## Risks
 
 - The remote repository was initialized on `master` after the issue branch was created. Their histories were unrelated, so the issue branch now includes a merge commit connecting them.
+- GitHub currently lists `issue/1-astro-lab-site` as the default branch even though the pull request targets `master`; the default-branch setting was not changed.
 
 ## Task List
 
@@ -32,10 +33,12 @@ Issue: https://github.com/labofone/home/issues/1
 - [x] Build the Lab of One landing page and content-driven research detail route.
 - [x] Add GitHub Pages deployment and content-authoring documentation.
 - [x] Verify the built base path and generated research route.
-- [ ] Push the issue branch and open a pull request against `master`.
+- [x] Push the issue branch and open [pull request #2](https://github.com/labofone/home/pull/2) against `master`, linked to issue #1.
 
 ## Verification
 
 - `npm run build`
 - Confirm generated HTML and assets use the `/home/` base path.
 - Check the built page at desktop and mobile widths in a browser.
+- `npm test` after switching the Pages workflow to `master`.
+- Parse `.github/workflows/deploy-pages.yml` and run `git diff --check`.
