@@ -19,3 +19,7 @@ test('uses the configured base path for local routes and public assets', () => {
   assert.ok(html.includes(`href="${siteRoot}favicon.svg"`));
   assert.ok(html.includes(`href="${assetRoot}`));
 });
+
+test('renders the centered hero orb inside the decorative art', () => {
+  assert.match(html, /<div class="hero-art" aria-hidden="true">[\s\S]*<div class="hero-orb"><\/div>/);
+});

@@ -251,21 +251,16 @@ p {
   mask-image: radial-gradient(circle, #000 60%, transparent 100%);
 }
 
-.hero-art::before,
-.hero-art::after {
+.hero-orb {
   position: absolute;
-  content: '';
-  border: 1px solid var(--line);
+  top: 50%;
+  left: 50%;
+  width: 21.54%;
+  aspect-ratio: 1;
+  background: var(--rust);
   border-radius: 50%;
-}
-
-.hero-art::before {
-  inset: 18%;
-}
-
-.hero-art::after {
-  inset: 34%;
-  border-color: var(--rust);
+  box-shadow: 0 0 0 14px var(--paper), 0 0 0 16px var(--rust);
+  transform: translate(-50%, -50%);
 }
 
 .art-caption {
