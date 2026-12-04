@@ -1,0 +1,79 @@
+name: Release
+
+# Runs when a vMAJOR.MINOR.PATCH tag is pushed. The tag is the version: the
+# workflow builds the artifact from it, verifies the artifact the way a consumer
+# uses it, writes SHA256SUMS, and publishes a GitHub Release with the archive
+# attached. docs/RELEASING.md is the procedure; docs/adr/0010 records why.
+#
+# Recovery: if this workflow is not yet on the tagged commit, push the tag after
+# it merges, or run this workflow by hand (workflow_dispatch) with the same tag.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The vX.Y.Z tag to (re)release; must already exist'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve the release tag
+        id: vars
+        env:
+          EVENT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          tag="$EVENT_TAG"
+          case "$tag" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "not a release tag: $tag" >&2; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the tag
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: git checkout --force "refs/tags/$TAG"
+
+      - name: Run the release tests
+        run: bash tests/test-release.sh
+
+      - name: Build and verify the release
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: scripts/release.sh --tag "$TAG" --out dist
+
+      - name: Write SHA256SUMS
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          cd dist
+          sha256sum "harness-$TAG.tar.gz" "harness-$TAG.zip" install.sh > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG exists; uploading assets to it" >&2
+            gh release upload "$TAG" "dist/harness-$TAG.tar.gz" "dist/harness-$TAG.zip" dist/install.sh dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" \
+              "dist/harness-$TAG.tar.gz" "dist/harness-$TAG.zip" dist/install.sh dist/SHA256SUMS \
+              --title "Agent Harness $TAG" \
+              --generate-notes
+          fi

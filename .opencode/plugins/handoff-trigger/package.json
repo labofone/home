@@ -1,0 +1,8 @@
+{
+  "name": "harness-handoff-trigger",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  }
+}

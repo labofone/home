@@ -25,3 +25,10 @@ pnpm-debug.log*
 
 # jetbrains setting folder
 .idea/
+
+# Local, session-scoped agent state. Not tracked.
+#
+# Tier 1 observations (ADR-009, specs/two-tier-issue-workflow.v1.md) are input to
+# the reviewer for one branch, like a session handoff. The schema example lives in
+# harness/templates/observations/README.md and is tracked; the records are not.
+.agent/observations/*.jsonl
