@@ -1,0 +1,55 @@
+---
+import { getCollection, render } from 'astro:content';
+import SiteLayout from '../../layouts/SiteLayout.astro';
+
+export async function getStaticPaths() {
+  const entries = await getCollection(
+    'research',
+    ({ data }) => data.published && !data.url,
+  );
+
+  return entries.map((entry) => ({
+    params: { slug: entry.id },
+    props: { entry },
+  }));
+}
+
+const { entry } = Astro.props;
+const { Content } = await render(entry);
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+---
+
+<SiteLayout title={`${entry.data.title} — Lab of One`} description={entry.data.description}>
+  <header class="site-header">
+    <a class="wordmark" href={base} aria-label="Lab of One home">Lab <span>of One</span></a>
+    <nav aria-label="Page navigation">
+      <a href={`${base}#research`}>All research</a>
+      <a href={`${base}#lab`}>The lab</a>
+    </nav>
+  </header>
+  <main class="article shell" id="main">
+    <a class="back-link" href={`${base}#research`}>Back to research</a>
+    <p class="eyebrow">{entry.data.kind}</p>
+    <h1>{entry.data.title}</h1>
+    <p class="article-description">{entry.data.description}</p>
+    {entry.data.date && (
+      <time datetime={entry.data.date.toISOString()}>
+        {entry.data.date.toLocaleDateString('en', {
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric',
+          timeZone: 'UTC',
+        })}
+      </time>
+    )}
+    <article class="prose">
+      <Content />
+    </article>
+  </main>
+  <footer class="site-footer shell">
+    <a class="wordmark" href={base}>Lab <span>of One</span></a>
+    <span>© {new Date().getFullYear()} Lab of One</span>
+  </footer>
+</SiteLayout>
