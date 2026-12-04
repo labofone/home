@@ -7,7 +7,7 @@ Issue: https://github.com/labofone/home/issues/1
 - Create an Astro static site at the repository root.
 - Use typed Astro content collections for lab information and research entries.
 - Rebuild the supplied editorial landing page direction with confirmed Lab of One content only.
-- Configure GitHub Pages for the `labofone/home` repository path and the `main` branch.
+- Configure GitHub Pages for the `labofone/home` repository path and the `master` branch.
 - Document local setup, content authoring, build, and the static hosting boundary.
 
 ## Slices
@@ -24,7 +24,7 @@ Issue: https://github.com/labofone/home/issues/1
 
 ## Risks
 
-- The remote repository has `main` configured as its default branch but currently has no branch refs or commits. A pull request may require the default branch to be seeded first.
+- The remote repository was initialized on `master` after the issue branch was created. Their histories were unrelated, so the issue branch now includes a merge commit connecting them.
 
 ## Task List
 
@@ -32,7 +32,7 @@ Issue: https://github.com/labofone/home/issues/1
 - [x] Build the Lab of One landing page and content-driven research detail route.
 - [x] Add GitHub Pages deployment and content-authoring documentation.
 - [x] Verify the built base path and generated research route.
-- [ ] Push the issue branch and open a pull request against `main`.
+- [ ] Push the issue branch and open a pull request against `master`.
 
 ## Verification
 

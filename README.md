@@ -30,6 +30,6 @@ Published research entries appear in the research list. Entries without an exter
 
 ## GitHub Pages
 
-This repository is `labofone/home`. The deployment workflow builds with `ASTRO_SITE_URL=https://labofone.github.io` and `ASTRO_BASE_PATH=/home`, producing `https://labofone.github.io/home/` URLs. It runs on pushes to `main`. In the repository settings, set Pages' build and deployment source to **GitHub Actions**.
+This repository is `labofone/home`. The deployment workflow builds with `ASTRO_SITE_URL=https://labofone.github.io` and `ASTRO_BASE_PATH=/home`, producing `https://labofone.github.io/home/` URLs. It runs on pushes to `master`. In the repository settings, set Pages' build and deployment source to **GitHub Actions**.
 
 Astro uses its normal static output in `dist/`. Locally, the default base is `/`; the GitHub workflow supplies `/home`. No provider adapter is configured, so a future Vercel or Netlify deployment can use `npm run build` and `dist/` without changing the app. Set `ASTRO_SITE_URL` to the canonical deployment URL if one is needed.
