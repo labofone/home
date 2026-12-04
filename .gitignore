@@ -1,9 +1,34 @@
+# build output
+dist/
+# generated types
+.astro/
+
+# dependencies
+node_modules/
+
+# logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+
+# environment variables
+.env
+.env.production
+.env.local
+.env.*.local
+*.pem
+
+# macOS-specific files
+.DS_Store
+
+# jetbrains setting folder
+.idea/
+
 # Local, session-scoped agent state. Not tracked.
 #
 # Tier 1 observations (ADR-009, specs/two-tier-issue-workflow.v1.md) are input to
 # the reviewer for one branch, like a session handoff. The schema example lives in
 # harness/templates/observations/README.md and is tracked; the records are not.
 .agent/observations/*.jsonl
-
-# Release build output from scripts/release.sh. Not tracked.
-dist/

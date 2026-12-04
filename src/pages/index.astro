@@ -1,0 +1,137 @@
+---
+import { getCollection, render } from 'astro:content';
+import SiteLayout from '../layouts/SiteLayout.astro';
+
+const [lab] = await getCollection('lab');
+
+if (!lab) {
+  throw new Error('The lab profile is missing from src/content/lab.');
+}
+
+const research = (await getCollection('research', ({ data }) => data.published))
+  .sort((a, b) => (b.data.date?.getTime() ?? 0) - (a.data.date?.getTime() ?? 0));
+const { Content: LabDescription } = await render(lab);
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+const repositoryUrl = 'https://github.com/labofone/home';
+---
+
+<SiteLayout>
+  <header class="site-header" id="top">
+    <a class="wordmark" href={base} aria-label="Lab of One home">Lab <span>of One</span></a>
+    <nav aria-label="Primary navigation">
+      <a href="#research">Research</a>
+      <a href="#lab">The lab</a>
+      <a href={repositoryUrl}>GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero shell" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow">Small-scale independent AI research</p>
+        <h1 id="hero-title">AI research <span>for people who build.</span></h1>
+        <p class="hero-description">
+          Lab of One is for advanced AI developers looking to ground their work in research.
+        </p>
+        <div class="hero-actions">
+          <a class="button button-dark" href="#research">Explore the research</a>
+          <a class="text-link" href="#lab">About the lab</a>
+        </div>
+      </div>
+      <div class="hero-art" aria-hidden="true">
+        <div class="dot-field"></div>
+        <div class="art-caption">LAB / 01</div>
+      </div>
+    </section>
+
+    <section class="focus shell" aria-labelledby="focus-title">
+      <div class="focus-heading">
+        <p class="eyebrow">The focus</p>
+        <h2 id="focus-title">Research at a human scale.</h2>
+      </div>
+      <p class="focus-copy">
+        Independent AI research, made for a community building with AI and looking for a stronger
+        foundation in the work.
+      </p>
+    </section>
+
+    <section class="research shell" id="research" aria-labelledby="research-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Research</p>
+          <h2 id="research-title">Selected work</h2>
+        </div>
+        <p>Research notes, papers, and projects from Lab of One.</p>
+      </div>
+
+      {research.length > 0 ? (
+        <ol class="research-list">
+          {research.map((entry) => {
+            const href = entry.data.url ?? `${base}research/${entry.id}/`;
+            return (
+              <li>
+                <article class="research-item">
+                  <div class="research-meta">
+                    <span>{entry.data.kind}</span>
+                    {entry.data.date && (
+                      <time datetime={entry.data.date.toISOString()}>
+                        {entry.data.date.toLocaleDateString('en', {
+                          year: 'numeric',
+                          month: 'short',
+                          day: 'numeric',
+                          timeZone: 'UTC',
+                        })}
+                      </time>
+                    )}
+                  </div>
+                  <div class="research-summary">
+                    <h3><a href={href}>{entry.data.title}</a></h3>
+                    <p>{entry.data.description}</p>
+                  </div>
+                  <a class="research-read" href={href}>Read entry</a>
+                </article>
+              </li>
+            );
+          })}
+        </ol>
+      ) : (
+        <div class="empty-state" role="status">
+          <h3>No research has been published here yet.</h3>
+          <p>New work will appear here when it is ready to share.</p>
+        </div>
+      )}
+    </section>
+
+    <section class="lab shell" id="lab" aria-labelledby="lab-title">
+      <div class="lab-heading">
+        <p class="eyebrow">The lab</p>
+        <h2 id="lab-title">Lab of One</h2>
+        <p class="lab-focus">{lab.data.focus}</p>
+      </div>
+      <div class="lab-description">
+        <LabDescription />
+        <dl>
+          <div>
+            <dt>For</dt>
+            <dd>{lab.data.audience}</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="close-band" aria-labelledby="close-title">
+      <div class="shell close-content">
+        <h2 id="close-title">Research belongs in the work we build.</h2>
+        <a class="button button-light" href={repositoryUrl}>Explore Lab of One on GitHub</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer shell">
+    <a class="wordmark" href={base}>Lab <span>of One</span></a>
+    <span>© {new Date().getFullYear()} Lab of One</span>
+    <a href={repositoryUrl}>Project source</a>
+  </footer>
+</SiteLayout>
