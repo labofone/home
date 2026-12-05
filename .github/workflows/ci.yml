@@ -12,31 +12,17 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          fetch-depth: 0
+          node-version: 24
+          cache: npm
 
-      - name: Run documentation link check
-        run: python3 scripts/check-docs.py
+      - name: Install dependencies
+        run: npm ci
 
-      - name: Run skill-mapping check
-        run: bash scripts/check-skill-mapping.sh
-
-      - name: Run worktree-procedure test
-        run: bash scripts/test-worktree-procedure.sh
-
-      - name: Run handoff hook test
-        run: node --test tests/test-handoff-hook.mjs
-
-      - name: Run install-path test
-        run: bash tests/test-install.sh
-
-      - name: Run reviewer-role test
-        run: bash tests/test-reviewer-role.sh
-
-      - name: Run observation-workflow test
-        run: bash tests/test-observation-workflow.sh
-
-      - name: Run release tests
-        run: bash tests/test-release.sh
+      - name: Build and test the site
+        run: npm test
