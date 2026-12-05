@@ -206,10 +206,11 @@ resolve_latest_tag() {
   tag=$(curl -fsSL "$RELEASE_BASE/latest.txt" </dev/null) \
     || die "cannot read the latest tag at $RELEASE_BASE/latest.txt"
   tag=$(printf '%s\n' "$tag" | tr -d '[:space:]')
-  case "$tag" in
-    v[0-9]*.[0-9]*.[0-9]*) printf '%s\n' "$tag" ;;
-    *) die "not a release tag in $RELEASE_BASE/latest.txt: ${tag:-<empty>}" ;;
-  esac
+  if printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    printf '%s\n' "$tag"
+  else
+    die "not a release tag in $RELEASE_BASE/latest.txt: ${tag:-<empty>}"
+  fi
 }
 
 # Verify an archive against the SHA256SUMS published beside it. python3 is
@@ -249,10 +250,9 @@ fetch_release() {
   if [ "$tag" = latest ]; then
     tag=$(resolve_latest_tag)
   fi
-  case "$tag" in
-    v[0-9]*) ;;
-    *) die "not a release tag: $tag (expected vMAJOR.MINOR.PATCH)" ;;
-  esac
+  if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    die "not a release tag: $tag (expected vMAJOR.MINOR.PATCH)"
+  fi
   dir=$(mktemp -d "${TMPDIR:-/tmp}/install-release.XXXXXX") \
     || die "cannot create a temporary directory"
   CLEANUP+=("$dir")
