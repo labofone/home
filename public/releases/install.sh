@@ -3,7 +3,9 @@
 #
 #   curl -fsSL <release>/install.sh | bash      # one step, latest release
 #   ./install.sh [--target DIR] [--release [TAG] | --archive FILE | --source DIR]
-#                [--version V] [--force] [--dry-run]
+#                [--version V] [--project-name NAME]
+#                [--project-description TEXT] [--repository-url URL]
+#                [--force] [--dry-run]
 #
 # Copies the portable layer (roles, skills, references, plugins, locked
 # configuration, templates) at a pinned version into DIR. The layer comes from
@@ -47,6 +49,11 @@ EXTRACT_TOP=""
 VERSION=""
 DRY_RUN=0
 FORCE=0
+PROJECT_NAME="${TARGET_PROJECT_NAME:-}"
+PROJECT_DESCRIPTION="${TARGET_PROJECT_DESCRIPTION:-}"
+REPOSITORY_URL="${TARGET_REPOSITORY_URL:-}"
+WORKTREE_SLUG=""
+AGENTS_CREATED=0
 
 # Temporary directories to remove on exit. A release download and its
 # extraction live here, never in the target.
@@ -84,7 +91,9 @@ docs/adr'
 usage() {
   cat <<'EOF'
 Usage: ./install.sh [--target DIR] [--release [TAG] | --archive FILE | --source DIR]
-                    [--version VERSION] [--force] [--dry-run] [--help]
+                    [--version VERSION] [--project-name NAME]
+                    [--project-description TEXT] [--repository-url URL]
+                    [--force] [--dry-run] [--help]
 
 Installs the agent harness into DIR (default: the current directory). DIR is
 initialized as a git repository when it is not already a work tree; the
@@ -116,6 +125,12 @@ Flags:
   --archive FILE   A release archive (.tar.gz, .tgz, or .zip). Its top-level
                    directory becomes the source and its VERSION the default.
   --version V      The version to record in DIR/HARNESS_VERSION.
+  --project-name NAME
+                   Replace {{PROJECT_NAME}} in a newly created AGENTS.md.
+  --project-description TEXT
+                   Replace {{PROJECT_DESCRIPTION}} in a newly created AGENTS.md.
+  --repository-url URL
+                   Replace {{REPOSITORY_URL}} in a newly created AGENTS.md.
   --force          Replace DIR/opencode.jsonc. State files are still kept.
   --dry-run        Print the actions; write and download nothing.
   --help           Show this help.
@@ -124,6 +139,12 @@ Exit codes: 0 installed, 1 failed, 2 usage, 3 the archive could not be read.
 
 The installer never runs DIR/init.sh; it prints the command. Install the
 runtime first (docs/prerequisites.md in the harness repository).
+
+Target metadata may also be supplied with TARGET_PROJECT_NAME,
+TARGET_PROJECT_DESCRIPTION, and TARGET_REPOSITORY_URL environment variables.
+Flags override environment values. When a value is omitted, its placeholder
+remains in installed target-owned state; the installer never guesses repository
+identity from the source checkout.
 EOF
 }
 
@@ -363,6 +384,64 @@ create_skeleton_dirs() {
   done
 }
 
+configure_target_text() {
+  local agents_created=$1
+  if [ "$DRY_RUN" = 1 ]; then
+    dry "configure target metadata and the installed skill lock"
+    return 0
+  fi
+  python3 - "$TARGET" "$PROJECT_NAME" "$PROJECT_DESCRIPTION" "$REPOSITORY_URL" "$WORKTREE_SLUG" "$agents_created" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+name, description, repository_url, worktree_slug = sys.argv[2:6]
+agents_created = sys.argv[6] == "1"
+
+skill = root / ".agents/skills/using-git-worktrees/SKILL.md"
+text = skill.read_text(encoding="utf-8")
+text = text.replace("../harness-issue-", f"../{worktree_slug}-issue-")
+skill.write_text(text, encoding="utf-8")
+
+lock_path = root / "skills.lock.json"
+lock = json.loads(lock_path.read_text(encoding="utf-8"))
+digest = hashlib.sha256(skill.read_bytes()).hexdigest()
+lock["skills"]["using-git-worktrees"]["files"]["SKILL.md"] = f"sha256:{digest}"
+lock_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+
+if agents_created:
+    agents = root / "AGENTS.md"
+    text = agents.read_text(encoding="utf-8")
+    values = {
+        "{{PROJECT_NAME}}": name,
+        "{{PROJECT_DESCRIPTION}}": description,
+        "{{REPOSITORY_URL}}": repository_url,
+    }
+    for placeholder, value in values.items():
+        if value:
+            text = text.replace(placeholder, value)
+    agents.write_text(text, encoding="utf-8")
+PY
+
+  if [ "$agents_created" = 1 ]; then
+    local missing=() joined="" field
+    [ -n "$PROJECT_NAME" ] || missing+=("PROJECT_NAME")
+    [ -n "$PROJECT_DESCRIPTION" ] || missing+=("PROJECT_DESCRIPTION")
+    [ -n "$REPOSITORY_URL" ] || missing+=("REPOSITORY_URL")
+    if [ "${#missing[@]}" -gt 0 ]; then
+      for field in "${missing[@]}"; do
+        joined="${joined:+$joined, }$field"
+      done
+      printf 'warning: AGENTS.md has unresolved target placeholders: %s; edit AGENTS.md to replace them\n' \
+        "$joined" >&2
+    fi
+  elif [ -n "$PROJECT_NAME" ] || [ -n "$PROJECT_DESCRIPTION" ] || [ -n "$REPOSITORY_URL" ]; then
+    printf 'note: keeping the existing AGENTS.md; target metadata flags apply only when the installer creates it\n' >&2
+  fi
+}
+
 create_state_file() {
   local name=$1
   local src="$SOURCE/harness/templates/$name"
@@ -372,6 +451,9 @@ create_state_file() {
     return 0
   fi
   copy_file "$src" "$dest"
+  if [ "$name" = "AGENTS.md" ]; then
+    AGENTS_CREATED=1
+  fi
   if [ "$name" = "init.sh" ] && [ "$DRY_RUN" = 0 ]; then
     chmod +x "$dest"
   fi
@@ -387,7 +469,7 @@ install_config() {
 }
 
 main() {
-  local d f modes tag
+  local d f modes tag project_hint
 
   modes=0
   [ "$SOURCE_GIVEN" = 1 ] && modes=$((modes + 1))
@@ -398,6 +480,11 @@ main() {
 
   [ -d "$TARGET" ] || die "target directory not found: $TARGET"
   TARGET=$(real_dir "$TARGET")
+  project_hint=${PROJECT_NAME:-$(basename "$TARGET")}
+  WORKTREE_SLUG=$(printf '%s' "$project_hint" |
+    tr '[:upper:]' '[:lower:]' |
+    sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')
+  [ -n "$WORKTREE_SLUG" ] || WORKTREE_SLUG=project
 
   # With no source named, a checkout installs from itself. A standalone or
   # piped installer has no layer beside it, so it fetches the latest release.
@@ -430,6 +517,7 @@ main() {
   [ -d "$SOURCE" ] || die "source directory not found: $SOURCE"
 
   SOURCE=$(real_dir "$SOURCE")
+  ensure_git_worktree
 
   [ "$TARGET" != "$SOURCE" ] \
     || die "target and source are the same directory: $TARGET"
@@ -447,9 +535,12 @@ main() {
   VERSION=$(resolve_version) \
     || die "cannot resolve the harness version: pass --version, set HARNESS_VERSION in the source, or tag the source"
 
-  check_link_conflicts
+  if [ "$DRY_RUN" = 0 ]; then
+    command -v python3 >/dev/null 2>&1 \
+      || die "python3 is required to configure installed metadata and the skill lock"
+  fi
 
-  ensure_git_worktree
+  check_link_conflicts
 
   say "Installing harness $VERSION into $TARGET"
   if [ "$DRY_RUN" = 1 ]; then
@@ -472,6 +563,7 @@ main() {
   for f in $STATE_FILES; do
     create_state_file "$f"
   done
+  configure_target_text "$AGENTS_CREATED"
 
   if [ "$DRY_RUN" = 1 ]; then
     dry "write $TARGET/HARNESS_VERSION ($VERSION)"
@@ -505,6 +597,15 @@ while [ $# -gt 0 ]; do
     --version)
       [ $# -ge 2 ] || usage_error "--version needs a value"
       VERSION=$2; shift 2 ;;
+    --project-name)
+      [ $# -ge 2 ] || usage_error "--project-name needs a value"
+      PROJECT_NAME=$2; shift 2 ;;
+    --project-description)
+      [ $# -ge 2 ] || usage_error "--project-description needs a value"
+      PROJECT_DESCRIPTION=$2; shift 2 ;;
+    --repository-url)
+      [ $# -ge 2 ] || usage_error "--repository-url needs a value"
+      REPOSITORY_URL=$2; shift 2 ;;
     --force)    FORCE=1; shift ;;
     --dry-run)  DRY_RUN=1; shift ;;
     --help|-h)  usage; exit 0 ;;
