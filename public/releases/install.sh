@@ -68,6 +68,7 @@ trap cleanup EXIT
 
 # The closed portable manifest. Nothing outside these paths is installed.
 PORTABLE_DIRS='.agents/agents
+.agents/shared
 .agents/skills
 .opencode/references
 .opencode/plugins
