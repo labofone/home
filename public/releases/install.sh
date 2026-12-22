@@ -874,6 +874,37 @@ for rel in tracked:
     if digest:
         files[rel] = digest
 
+# A target installed by an older installer has HARNESS_VERSION but no
+# manifest. Its existing AGENTS.md is harness-created state, even though this
+# install keeps it unchanged; record it as managed from the new template so
+# later upgrades reconcile it. A fresh target's own AGENTS.md stays unmanaged.
+legacy = (has_manifest != "1"
+          and os.path.isfile(os.path.join(root, "HARNESS_VERSION")))
+
+def infer_legacy_substitutions(path):
+    try:
+        lines = open(path, encoding="utf-8").read().splitlines()
+    except OSError:
+        return None
+    if (len(lines) < 5 or lines[1] != "" or lines[3] != ""
+            or not lines[0].startswith("# ")
+            or not lines[0].endswith(" Agent Router")
+            or not lines[4].startswith("Repository: ")):
+        return None
+    values = {
+        "PROJECT_NAME": lines[0][2:-len(" Agent Router")].strip(),
+        "PROJECT_DESCRIPTION": lines[2],
+        "REPOSITORY_URL": lines[4][len("Repository: "):].strip(),
+    }
+    for key, placeholder in (
+        ("PROJECT_NAME", "{{PROJECT_NAME}}"),
+        ("PROJECT_DESCRIPTION", "{{PROJECT_DESCRIPTION}}"),
+        ("REPOSITORY_URL", "{{REPOSITORY_URL}}"),
+    ):
+        if values[key] == placeholder:
+            values[key] = ""
+    return values
+
 # Preserve the managed flag and substitutions across upgrades; on a fresh
 # install they come from the current flags.
 old_managed = managed == "1"
@@ -882,6 +913,11 @@ old_subs = {"PROJECT_NAME": name, "PROJECT_DESCRIPTION": description,
 if has_manifest == "1" and os.path.isfile(manifest_path):
     old_managed = bool(old_agents.get("managed", False))
     old_subs = old_agents.get("substitutions", old_subs)
+elif legacy and os.path.isfile(os.path.join(root, "AGENTS.md")):
+    old_managed = True
+    inferred = infer_legacy_substitutions(os.path.join(root, "AGENTS.md"))
+    if inferred is not None:
+        old_subs = inferred
 
 # Record the template rendered with the substitutions, not the target's edited
 # copy: it is the merge base that lets later upgrades keep those edits.
