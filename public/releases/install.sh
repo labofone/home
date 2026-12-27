@@ -5,6 +5,7 @@
 #   ./install.sh [--target DIR] [--release [TAG] | --archive FILE | --source DIR]
 #                [--version V] [--project-name NAME]
 #                [--project-description TEXT] [--repository-url URL]
+#                [--instructions-strategy merge|independent]
 #                [--force] [--dry-run]
 #
 # Copies the portable layer (roles, skills, references, plugins, locked
@@ -16,6 +17,11 @@
 # repository's state or development assets, never runs the target's init.sh,
 # and leaves no download behind in the target.
 #
+# Instructions strategy (ADR-0018): the default merge strategy manages
+# AGENTS.md; the independent strategy manages HARNESS.md and registers it in a
+# dedicated .opencode/opencode.jsonc with "instructions": ["HARNESS.md"],
+# leaving the target's AGENTS.md and root opencode.jsonc untouched.
+#
 # Every install records an install manifest (.harness/manifest.json). An upgrade
 # reconciles a diverged portable layer by checksum-gated three-way merge: local
 # edits are kept, upstream changes are applied, and a genuine conflict refuses
@@ -24,7 +30,8 @@
 # The boundary is docs/adr/0004-script-boundaries.md; the consumption model is
 # docs/adr/0005-portable-layer-consumption.md; the release artifact and its
 # workflow are docs/adr/0010-release-artifacts-and-workflow.md; upgrade
-# reconciliation is docs/adr/0017-reconcile-diverged-portable-files.md.
+# reconciliation is docs/adr/0017-reconcile-diverged-portable-files.md; the
+# instructions strategy is docs/adr/0018-instructions-strategy.md.
 #
 # Exit: 0 installed, 1 failed (including an upgrade conflict), 2 usage,
 # 3 archive could not be extracted.
@@ -61,6 +68,28 @@ PROJECT_DESCRIPTION="${TARGET_PROJECT_DESCRIPTION:-}"
 REPOSITORY_URL="${TARGET_REPOSITORY_URL:-}"
 WORKTREE_SLUG=""
 AGENTS_CREATED=0
+HARNESS_CREATED=0
+INSTRUCTIONS_CONFIG_CREATED=0
+STRATEGY_REQUESTED=""
+INSTRUCTIONS_STRATEGY=""
+FINAL_AGENTS_MANAGED=0
+FINAL_HARNESS_MANAGED=0
+FINAL_CONFIG_MANAGED=0
+OLD_AGENTS_MANAGED=0
+OLD_HARNESS_MANAGED=0
+OLD_CONFIG_MANAGED=0
+OLD_STRATEGY=""
+LEGACY_TARGET=0
+FALLBACK_APPLIED=0
+ROUTER_TEMPLATE="harness/templates/AGENTS.md"
+INSTRUCTIONS_CONFIG_PATH=".opencode/opencode.jsonc"
+INSTRUCTIONS_CONFIG_CONTENT='{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": [
+    "HARNESS.md"
+  ]
+}
+'
 
 # Upgrade reconciliation state (ADR-0017). The manifest is target-side installer
 # state; PREV_VERSION is the version it recorded; STAGE_DIR holds merge results
@@ -77,6 +106,8 @@ KEEP_FILES=()
 PRUNE_FILES=()
 KEPTDEL_FILES=()
 AGENTS_STATUS=""
+HARNESS_STATUS=""
+INSTRUCTIONS_CONFIG_STATUS=""
 
 # Temporary directories to remove on exit. A release download and its
 # extraction live here, never in the target.
@@ -117,6 +148,7 @@ usage() {
 Usage: ./install.sh [--target DIR] [--release [TAG] | --archive FILE | --source DIR]
                     [--version VERSION] [--project-name NAME]
                     [--project-description TEXT] [--repository-url URL]
+                    [--instructions-strategy merge|independent]
                     [--force] [--dry-run] [--help]
 
 Installs the agent harness into DIR (default: the current directory). DIR is
@@ -144,6 +176,19 @@ changed in the same region is a conflict: the upgrade is refused (exit 1), the
 target is left untouched, and the conflicted files are named. An unmodified file
 is overwritten as before. See docs/adr/0017-reconcile-diverged-portable-files.md.
 
+The instructions strategy selects which router file the installer manages. The
+default merge strategy creates and reconciles AGENTS.md in the repository root.
+The independent strategy creates and reconciles HARNESS.md instead and registers
+it in a dedicated .opencode/opencode.jsonc with "instructions": ["HARNESS.md"];
+the target's AGENTS.md and root opencode.jsonc are left untouched. When the
+flag is omitted, an upgrade reuses the strategy recorded in the manifest, a
+fresh install prefers merge, and the installer falls back to independent when
+AGENTS.md is target-owned, is not a regular file, or conflicts with an upgrade.
+An explicit switch that would leave the other strategy's managed router active
+is refused with migration guidance. OpenCode loads instructions entries after
+discovered AGENTS.md files; both join the initial instruction set. See
+docs/adr/0018-instructions-strategy.md.
+
 Flags:
   --target DIR     The work tree to install into. Default: the current
                    directory. A plain directory is initialized as a git
@@ -157,11 +202,19 @@ Flags:
                    directory becomes the source and its VERSION the default.
   --version V      The version to record in DIR/HARNESS_VERSION.
   --project-name NAME
-                   Replace {{PROJECT_NAME}} in a newly created AGENTS.md.
+                   Replace {{PROJECT_NAME}} in a newly created AGENTS.md or
+                   HARNESS.md.
   --project-description TEXT
-                   Replace {{PROJECT_DESCRIPTION}} in a newly created AGENTS.md.
+                   Replace {{PROJECT_DESCRIPTION}} in a newly created
+                   AGENTS.md or HARNESS.md.
   --repository-url URL
-                   Replace {{REPOSITORY_URL}} in a newly created AGENTS.md.
+                   Replace {{REPOSITORY_URL}} in a newly created AGENTS.md or
+                   HARNESS.md.
+  --instructions-strategy merge|independent
+                   Manage AGENTS.md (merge, the default) or manage HARNESS.md
+                   and register it through .opencode/opencode.jsonc
+                   (independent). Omitted means reuse the manifest strategy or
+                   prefer merge with safe fallback.
   --force          Replace DIR/opencode.jsonc. State files are still kept.
   --dry-run        Print the actions; write and download nothing.
   --help           Show this help.
@@ -193,6 +246,162 @@ usage_error() {
 
 # Resolve a directory to an absolute, symlink-free path.
 real_dir() { ( cd "$1" && pwd -P ); }
+
+# Path predicates for target-owned and installer-managed state. A symlink is
+# never a regular file here even when its target is one: the installer manages
+# files, not arbitrary target-owned links.
+path_occupied() { [ -e "$1" ] || [ -L "$1" ]; }
+path_regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
+
+# Read a dotted value from the install manifest, printing booleans as
+# true/false. Missing keys or a missing manifest print the default.
+manifest_get() {
+  python3 - "$MANIFEST_PATH" "$1" "${2:-}" <<'PY'
+import json
+import sys
+
+path, key, default = sys.argv[1:4]
+try:
+    with open(path, encoding="utf-8") as handle:
+        value = json.load(handle)
+except Exception:
+    value = {}
+for part in key.split("."):
+    if not isinstance(value, dict) or part not in value:
+        value = default
+        break
+    value = value[part]
+if isinstance(value, bool):
+    value = "true" if value else "false"
+print(value)
+PY
+}
+
+# Refuse an independent-strategy install when HARNESS.md or the dedicated
+# instructions config is occupied by target-owned or unmanageable state. These
+# paths are never overwritten unless the manifest records them as managed.
+check_independent_paths_safe() {
+  local context=${1:-}
+  local prefix=""
+  [ -z "$context" ] || prefix="$context; "
+  if path_occupied "$TARGET/HARNESS.md" \
+      && { [ "$OLD_HARNESS_MANAGED" != 1 ] || ! path_regular "$TARGET/HARNESS.md"; }; then
+    die "${prefix}cannot manage HARNESS.md: it exists and is not an installer-managed regular file; move it aside or migrate it first, then re-run"
+  fi
+  if path_occupied "$TARGET/.opencode" && [ ! -d "$TARGET/.opencode" ]; then
+    die "${prefix}cannot manage $INSTRUCTIONS_CONFIG_PATH: .opencode exists and is not a directory"
+  fi
+  if path_occupied "$TARGET/$INSTRUCTIONS_CONFIG_PATH" \
+      && { [ "$OLD_CONFIG_MANAGED" != 1 ] || ! path_regular "$TARGET/$INSTRUCTIONS_CONFIG_PATH"; }; then
+    die "${prefix}cannot manage $INSTRUCTIONS_CONFIG_PATH: it exists and is not installer-managed; move it aside or migrate it first, then re-run"
+  fi
+}
+
+# Resolve which instructions strategy this run uses and validate it before any
+# target write. Explicit choices that would leave the other strategy's managed
+# router active are refused with migration guidance. Omitted choices reuse the
+# recorded strategy, prefer merge, and fall back to independent when AGENTS.md
+# cannot be safely created or managed.
+resolve_strategy() {
+  local explicit=$STRATEGY_REQUESTED
+  local chosen="" fallback_reason=""
+  local agents_occupied=0 agents_regular=0
+  local harness_occupied=0 harness_regular=0 config_occupied=0 config_regular=0
+  local inferred_subs=""
+
+  OLD_STRATEGY=""
+  OLD_AGENTS_MANAGED=0
+  OLD_HARNESS_MANAGED=0
+  OLD_CONFIG_MANAGED=0
+  LEGACY_TARGET=0
+
+  path_occupied "$TARGET/AGENTS.md" && agents_occupied=1
+  path_regular "$TARGET/AGENTS.md" && agents_regular=1
+  path_occupied "$TARGET/HARNESS.md" && harness_occupied=1
+  path_regular "$TARGET/HARNESS.md" && harness_regular=1
+  path_occupied "$TARGET/$INSTRUCTIONS_CONFIG_PATH" && config_occupied=1
+  path_regular "$TARGET/$INSTRUCTIONS_CONFIG_PATH" && config_regular=1
+
+  if [ "$HAS_MANIFEST" = 1 ]; then
+    OLD_STRATEGY=$(manifest_get instructions_strategy "")
+    [ "$OLD_STRATEGY" = "merge" ] || [ "$OLD_STRATEGY" = "independent" ] || OLD_STRATEGY=""
+    [ "$(manifest_get agents.managed false)" = "true" ] && OLD_AGENTS_MANAGED=1
+    [ "$(manifest_get harness.managed false)" = "true" ] && OLD_HARNESS_MANAGED=1
+    [ "$(manifest_get instructions_config.managed false)" = "true" ] && OLD_CONFIG_MANAGED=1
+  elif [ -e "$TARGET/HARNESS_VERSION" ]; then
+    LEGACY_TARGET=1
+    # A pre-manifest target's existing regular AGENTS.md is harness-created
+    # state (ADR-0017), so it is inferred as managed until a manifest exists.
+    if [ "$agents_regular" = 1 ]; then
+      OLD_AGENTS_MANAGED=1
+    fi
+  fi
+
+  case "$explicit" in
+    independent)
+      if [ "$OLD_AGENTS_MANAGED" = 1 ] && [ "$agents_occupied" = 1 ]; then
+        die "cannot switch to --instructions-strategy independent while AGENTS.md is installer-managed; migrate by merging its content into your own router and removing AGENTS.md, then re-run"
+      fi
+      check_independent_paths_safe ""
+      INSTRUCTIONS_STRATEGY=independent
+      FINAL_AGENTS_MANAGED=0
+      FINAL_HARNESS_MANAGED=1
+      FINAL_CONFIG_MANAGED=1
+      return 0
+      ;;
+    merge)
+      if { [ "$OLD_HARNESS_MANAGED" = 1 ] && [ "$harness_occupied" = 1 ]; } \
+          || { [ "$OLD_CONFIG_MANAGED" = 1 ] && [ "$config_occupied" = 1 ]; }; then
+        die "cannot switch to --instructions-strategy merge while HARNESS.md or $INSTRUCTIONS_CONFIG_PATH is installer-managed; migrate by removing the managed HARNESS.md and $INSTRUCTIONS_CONFIG_PATH, then re-run"
+      fi
+      if [ "$agents_occupied" = 1 ] \
+          && { [ "$OLD_AGENTS_MANAGED" != 1 ] || [ "$agents_regular" != 1 ]; }; then
+        die "cannot use --instructions-strategy merge: AGENTS.md exists and is not an installer-managed regular file; move it aside or omit --instructions-strategy to let the installer fall back to HARNESS.md"
+      fi
+      INSTRUCTIONS_STRATEGY=merge
+      FINAL_AGENTS_MANAGED=1
+      FINAL_HARNESS_MANAGED=0
+      FINAL_CONFIG_MANAGED=0
+      return 0
+      ;;
+    "") ;;
+    *) usage_error "--instructions-strategy must be merge or independent" ;;
+  esac
+
+  # Omitted strategy: reuse the manifest's record, otherwise prefer merge.
+  if [ "$HAS_MANIFEST" = 1 ] && [ -n "$OLD_STRATEGY" ]; then
+    chosen=$OLD_STRATEGY
+  else
+    chosen=merge
+  fi
+
+  if [ "$chosen" = "merge" ] && [ "$agents_occupied" = 1 ] \
+      && { [ "$OLD_AGENTS_MANAGED" != 1 ] || [ "$agents_regular" != 1 ]; }; then
+    if [ "$agents_regular" = 1 ]; then
+      fallback_reason="AGENTS.md is target-owned"
+    else
+      fallback_reason="AGENTS.md is not a regular file"
+    fi
+    chosen=independent
+  fi
+
+  if [ "$chosen" = "independent" ]; then
+    check_independent_paths_safe "$fallback_reason"
+    if [ -n "$fallback_reason" ]; then
+      printf 'note: %s; falling back to the independent instructions strategy (HARNESS.md)\n' \
+        "$fallback_reason" >&2
+    fi
+    INSTRUCTIONS_STRATEGY=independent
+    FINAL_AGENTS_MANAGED=0
+    FINAL_HARNESS_MANAGED=1
+    FINAL_CONFIG_MANAGED=1
+  else
+    INSTRUCTIONS_STRATEGY=merge
+    FINAL_AGENTS_MANAGED=1
+    FINAL_HARNESS_MANAGED=0
+    FINAL_CONFIG_MANAGED=0
+  fi
+}
 
 # The harness's workflow is git-based (branches, worktrees, commits), so a
 # target that is not a work tree is initialized as one. A target inside
@@ -417,12 +626,12 @@ create_skeleton_dirs() {
 }
 
 configure_target_text() {
-  local agents_created=$1
+  local router_name=$1 router_created=$2
   if [ "$DRY_RUN" = 1 ]; then
     dry "configure target metadata and the installed skill lock"
     return 0
   fi
-  python3 - "$TARGET" "$PROJECT_NAME" "$PROJECT_DESCRIPTION" "$REPOSITORY_URL" "$WORKTREE_SLUG" "$agents_created" <<'PY'
+  python3 - "$TARGET" "$PROJECT_NAME" "$PROJECT_DESCRIPTION" "$REPOSITORY_URL" "$WORKTREE_SLUG" "$router_created" "$router_name" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -430,7 +639,8 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 name, description, repository_url, worktree_slug = sys.argv[2:6]
-agents_created = sys.argv[6] == "1"
+router_created = sys.argv[6] == "1"
+router_name = sys.argv[7]
 
 skill = root / ".agents/skills/using-git-worktrees/SKILL.md"
 text = skill.read_text(encoding="utf-8")
@@ -443,9 +653,9 @@ digest = hashlib.sha256(skill.read_bytes()).hexdigest()
 lock["skills"]["using-git-worktrees"]["files"]["SKILL.md"] = f"sha256:{digest}"
 lock_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
 
-if agents_created:
-    agents = root / "AGENTS.md"
-    text = agents.read_text(encoding="utf-8")
+if router_created:
+    router = root / router_name
+    text = router.read_text(encoding="utf-8")
     values = {
         "{{PROJECT_NAME}}": name,
         "{{PROJECT_DESCRIPTION}}": description,
@@ -454,10 +664,10 @@ if agents_created:
     for placeholder, value in values.items():
         if value:
             text = text.replace(placeholder, value)
-    agents.write_text(text, encoding="utf-8")
+    router.write_text(text, encoding="utf-8")
 PY
 
-  if [ "$agents_created" = 1 ]; then
+  if [ "$router_created" = 1 ]; then
     local missing=() joined="" field
     [ -n "$PROJECT_NAME" ] || missing+=("PROJECT_NAME")
     [ -n "$PROJECT_DESCRIPTION" ] || missing+=("PROJECT_DESCRIPTION")
@@ -466,11 +676,12 @@ PY
       for field in "${missing[@]}"; do
         joined="${joined:+$joined, }$field"
       done
-      printf 'warning: AGENTS.md has unresolved target placeholders: %s; edit AGENTS.md to replace them\n' \
-        "$joined" >&2
+      printf 'warning: %s has unresolved target placeholders: %s; edit %s to replace them\n' \
+        "$router_name" "$joined" "$router_name" >&2
     fi
   elif [ -n "$PROJECT_NAME" ] || [ -n "$PROJECT_DESCRIPTION" ] || [ -n "$REPOSITORY_URL" ]; then
-    printf 'note: keeping the existing AGENTS.md; target metadata flags apply only when the installer creates it\n' >&2
+    printf 'note: keeping the existing %s; target metadata flags apply only when the installer creates it\n' \
+      "$router_name" >&2
   fi
 }
 
@@ -483,12 +694,58 @@ create_state_file() {
     return 0
   fi
   copy_file "$src" "$dest"
-  if [ "$name" = "AGENTS.md" ]; then
-    AGENTS_CREATED=1
-  fi
   if [ "$name" = "init.sh" ] && [ "$DRY_RUN" = 0 ]; then
     chmod +x "$dest"
   fi
+}
+
+# Create the active instructions router on a fresh or pre-manifest install. A
+# manifest upgrade stages its reconciled router through apply_upgrade instead.
+create_target_router() {
+  local router template="${SOURCE}/${ROUTER_TEMPLATE}"
+  if [ "$INSTRUCTIONS_STRATEGY" = "independent" ]; then
+    router="HARNESS.md"
+  else
+    router="AGENTS.md"
+  fi
+  if [ "$HAS_MANIFEST" = 1 ]; then
+    return 0
+  fi
+  if path_occupied "$TARGET/$router"; then
+    if [ "$router" = "AGENTS.md" ] && path_regular "$TARGET/AGENTS.md"; then
+      # A pre-manifest target keeps its existing AGENTS.md and records it as
+      # managed from this upgrade on (ADR-0017).
+      step "keep $router (exists)"
+      return 0
+    fi
+    die "refusing to replace $router: it exists and is not installer-managed"
+  fi
+  copy_file "$template" "$TARGET/$router"
+  if [ "$router" = "AGENTS.md" ]; then
+    AGENTS_CREATED=1
+  else
+    HARNESS_CREATED=1
+  fi
+}
+
+# Create the dedicated instructions config for an independent install. A
+# manifest upgrade stages and applies it through apply_upgrade.
+install_instructions_config() {
+  local dest="$TARGET/$INSTRUCTIONS_CONFIG_PATH"
+  if [ "$INSTRUCTIONS_STRATEGY" != "independent" ] || [ "$HAS_MANIFEST" = 1 ]; then
+    return 0
+  fi
+  if path_occupied "$dest"; then
+    die "refusing to replace $INSTRUCTIONS_CONFIG_PATH: it exists and is not installer-managed"
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    dry "create $INSTRUCTIONS_CONFIG_PATH (instructions: HARNESS.md)"
+    return 0
+  fi
+  mkdir -p "$(dirname "$dest")"
+  printf '%s' "$INSTRUCTIONS_CONFIG_CONTENT" > "$dest"
+  INSTRUCTIONS_CONFIG_CREATED=1
+  step "created $INSTRUCTIONS_CONFIG_PATH (registers HARNESS.md)"
 }
 
 install_config() {
@@ -730,29 +987,36 @@ merge_diverged_file() {
   return 0
 }
 
-# Reconcile AGENTS.md against the new template. Writes the result into the
-# staging directory and sets AGENTS_STATUS to SKIP/RECREATE/MERGE/CONFLICT/ERROR.
-reconcile_agents_md() {
-  local status
-  status=$(python3 - "$TARGET" "$SOURCE" "$MANIFEST_PATH" "$STAGE_DIR" <<'PY'
-import hashlib, json, os, shutil, subprocess, sys
+# Reconcile an active router file against the new template. Writes the result
+# into the staging directory and prints SKIP/RECREATE/MERGE/CONFLICT/
+# UNMANAGEABLE/ERROR. The manifest section supplies the recorded baseline and
+# substitutions; a missing managed router is recreated from the recorded
+# substitutions. HARNESS.md inherits AGENTS.md substitutions when switching
+# strategies so project identity survives the migration.
+reconcile_router_file() {
+  local router=$1 section=$2 status=""
+  if ! status=$(python3 - "$TARGET" "$SOURCE" "$MANIFEST_PATH" "$STAGE_DIR" "$router" "$section" <<'PY'
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
 
-target, source, manifest_path, stage = sys.argv[1:5]
+target, source, manifest_path, stage, router, section = sys.argv[1:7]
 with open(manifest_path, encoding="utf-8") as handle:
     manifest = json.load(handle)
-agents = manifest.get("agents", {})
-managed = agents.get("managed", False)
-recorded = agents.get("content", "")
-subs = agents.get("substitutions", {})
+data = manifest.get(section, {})
+recorded = data.get("content", "")
+subs = data.get("substitutions", {})
+if section == "harness" and not subs:
+    subs = manifest.get("agents", {}).get("substitutions", {})
 
-agents_path = os.path.join(target, "AGENTS.md")
-if not managed or not os.path.isfile(agents_path):
-    print("SKIP")
+router_path = os.path.join(target, router)
+result_path = os.path.join(stage, router)
+if os.path.islink(router_path) or (os.path.exists(router_path) and not os.path.isfile(router_path)):
+    print("UNMANAGEABLE")
     sys.exit(0)
-
-current = open(agents_path, encoding="utf-8").read()
-recorded_hash = hashlib.sha256(recorded.encode("utf-8")).hexdigest()
-current_hash = hashlib.sha256(current.encode("utf-8")).hexdigest()
 
 template = open(os.path.join(source, "harness/templates/AGENTS.md"), encoding="utf-8").read()
 values = {
@@ -765,20 +1029,28 @@ for placeholder, value in values.items():
     if value:
         theirs = theirs.replace(placeholder, value)
 
-result_path = os.path.join(stage, "AGENTS.md")
+if not os.path.exists(router_path):
+    with open(result_path, "w", encoding="utf-8") as handle:
+        handle.write(theirs)
+    print("RECREATE")
+    sys.exit(0)
+
+current = open(router_path, encoding="utf-8").read()
+recorded_hash = hashlib.sha256(recorded.encode("utf-8")).hexdigest()
+current_hash = hashlib.sha256(current.encode("utf-8")).hexdigest()
 if current_hash == recorded_hash:
     with open(result_path, "w", encoding="utf-8") as handle:
         handle.write(theirs)
     print("RECREATE")
     sys.exit(0)
 
-base_path = os.path.join(stage, "agents-base")
-theirs_path = os.path.join(stage, "agents-theirs")
+base_path = os.path.join(stage, section + "-base")
+theirs_path = os.path.join(stage, section + "-theirs")
 with open(base_path, "w", encoding="utf-8") as handle:
     handle.write(recorded)
 with open(theirs_path, "w", encoding="utf-8") as handle:
     handle.write(theirs)
-shutil.copyfile(agents_path, result_path)
+shutil.copyfile(router_path, result_path)
 rc = subprocess.run(
     ["git", "merge-file", "--diff3", "-L", "target", "-L", "installed", "-L", "upstream",
      result_path, base_path, theirs_path]).returncode
@@ -789,27 +1061,121 @@ elif 1 <= rc <= 127:
 else:
     print("ERROR")
 PY
-  ) || { AGENTS_STATUS="ERROR"; return 0; }
-  AGENTS_STATUS="$status"
-  if [ "$AGENTS_STATUS" = "CONFLICT" ]; then
-    CONFLICT_FILES+=("AGENTS.md")
+  ); then
+    status="ERROR"
   fi
+  printf -v "$3" '%s' "$status"
 }
 
-# Record the install manifest after adaptation and AGENTS.md reconciliation.
+# Reconcile the dedicated instructions config for an independent install. The
+# config is installer-managed; edits are merged against its recorded baseline.
+reconcile_instructions_config() {
+  local status=""
+  if ! status=$(INSTRUCTIONS_CONFIG_EXPECTED="$INSTRUCTIONS_CONFIG_CONTENT" \
+    python3 - "$TARGET" "$MANIFEST_PATH" "$STAGE_DIR" "$INSTRUCTIONS_CONFIG_PATH" <<'PY'
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+target, manifest_path, stage, rel = sys.argv[1:5]
+expected = os.environ["INSTRUCTIONS_CONFIG_EXPECTED"]
+with open(manifest_path, encoding="utf-8") as handle:
+    manifest = json.load(handle)
+config = manifest.get("instructions_config", {})
+recorded = config.get("content", "")
+path = os.path.join(target, rel)
+result_path = os.path.join(stage, "instructions_config")
+if os.path.islink(path) or (os.path.exists(path) and not os.path.isfile(path)):
+    print("UNMANAGEABLE")
+    sys.exit(0)
+if not os.path.exists(path):
+    os.makedirs(os.path.dirname(result_path), exist_ok=True)
+    with open(result_path, "w", encoding="utf-8") as handle:
+        handle.write(expected)
+    print("CREATE")
+    sys.exit(0)
+current = open(path, encoding="utf-8").read()
+if current == expected:
+    print("UNCHANGED")
+    sys.exit(0)
+if recorded and current == recorded:
+    os.makedirs(os.path.dirname(result_path), exist_ok=True)
+    with open(result_path, "w", encoding="utf-8") as handle:
+        handle.write(expected)
+    print("RECREATE")
+    sys.exit(0)
+if not recorded:
+    print("CONFLICT")
+    sys.exit(0)
+base_path = os.path.join(stage, "instructions_config-base")
+theirs_path = os.path.join(stage, "instructions_config-theirs")
+os.makedirs(os.path.dirname(result_path), exist_ok=True)
+with open(base_path, "w", encoding="utf-8") as handle:
+    handle.write(recorded)
+with open(theirs_path, "w", encoding="utf-8") as handle:
+    handle.write(expected)
+shutil.copyfile(path, result_path)
+rc = subprocess.run(
+    ["git", "merge-file", "--diff3", "-L", "target", "-L", "installed", "-L", "upstream",
+     result_path, base_path, theirs_path]).returncode
+if rc == 0:
+    print("MERGE")
+elif 1 <= rc <= 127:
+    print("CONFLICT")
+else:
+    print("ERROR")
+PY
+  ); then
+    status="ERROR"
+  fi
+  printf -v "$1" '%s' "$status"
+}
+
+# Attempt the automatic AGENTS.md-conflict fallback to HARNESS.md. The other
+# strategy's paths must be free or already installer-managed. On success the
+# strategy globals and staged HARNESS.md/config are updated; AGENTS.md itself is
+# left untouched and is no longer managed.
+attempt_conflict_fallback() {
+  if { path_occupied "$TARGET/HARNESS.md" \
+        && { [ "$OLD_HARNESS_MANAGED" != 1 ] || ! path_regular "$TARGET/HARNESS.md"; }; } \
+      || { path_occupied "$TARGET/.opencode" && [ ! -d "$TARGET/.opencode" ]; } \
+      || { path_occupied "$TARGET/$INSTRUCTIONS_CONFIG_PATH" \
+        && { [ "$OLD_CONFIG_MANAGED" != 1 ] || ! path_regular "$TARGET/$INSTRUCTIONS_CONFIG_PATH"; }; }; then
+    return 1
+  fi
+  INSTRUCTIONS_STRATEGY=independent
+  FALLBACK_APPLIED=1
+  FINAL_AGENTS_MANAGED=0
+  FINAL_HARNESS_MANAGED=1
+  FINAL_CONFIG_MANAGED=1
+  AGENTS_STATUS="SKIP"
+  reconcile_router_file "HARNESS.md" "harness" HARNESS_STATUS
+  reconcile_instructions_config INSTRUCTIONS_CONFIG_STATUS
+  printf 'note: AGENTS.md conflicts with the new template; falling back to the independent instructions strategy (HARNESS.md); AGENTS.md is left untouched\n' >&2
+  return 0
+}
+
+# Record the install manifest after adaptation and router/config reconciliation.
 # The recorded file set is the portable dirs plus opencode.jsonc, matching the
 # set classify_upgrade compares against; skills.lock.json is machine-generated
-# and replaced by contract, so it is not tracked.
+# and replaced by contract, so it is not tracked. Router and instructions-config
+# baselines are recorded separately with their ownership flags and substitutions.
 record_manifest() {
-  local managed=$1 name=$2 description=$3 repository_url=$4 version=$5 keep_list=$6
+  local strategy=$1 agents_managed=$2 harness_managed=$3 config_managed=$4
+  local name=$5 description=$6 repository_url=$7 version=$8 keep_list=$9
   mkdir -p "$TARGET/.harness" || return 1
-  python3 - "$TARGET" "$SOURCE" "$MANIFEST_PATH" "$managed" "$name" "$description" \
-    "$repository_url" "$version" "$HAS_MANIFEST" "$PORTABLE_DIRS" "$WORKTREE_SLUG" \
-    "$keep_list" <<'PY'
+  python3 - "$TARGET" "$SOURCE" "$MANIFEST_PATH" "$strategy" \
+    "$agents_managed" "$harness_managed" "$config_managed" \
+    "$name" "$description" "$repository_url" "$version" "$HAS_MANIFEST" \
+    "$PORTABLE_DIRS" "$WORKTREE_SLUG" "$keep_list" "$INSTRUCTIONS_CONFIG_CONTENT" <<'PY'
 import hashlib, json, os, sys
 
-(target, source, manifest_path, managed, name, description, repository_url,
- version, has_manifest, dirs_arg, worktree_slug, keep_list) = sys.argv[1:13]
+(target, source, manifest_path, strategy, agents_managed, harness_managed,
+ config_managed, name, description, repository_url, version, has_manifest,
+ dirs_arg, worktree_slug, keep_list, expected_config) = sys.argv[1:17]
 root = os.path.abspath(target)
 source_root = os.path.abspath(source)
 portable_dirs = dirs_arg.split()
@@ -852,12 +1218,16 @@ old = {}
 old_files = {}
 old_ancestors = {}
 old_agents = {}
+old_harness = {}
+old_config = {}
 if has_manifest == "1" and os.path.isfile(manifest_path):
     try:
         old = json.load(open(manifest_path, encoding="utf-8"))
         old_files = old.get("files", {})
         old_ancestors = old.get("ancestors", {})
         old_agents = old.get("agents", {})
+        old_harness = old.get("harness", {})
+        old_config = old.get("instructions_config", {})
     except Exception:
         pass
 
@@ -875,9 +1245,8 @@ for rel in tracked:
         files[rel] = digest
 
 # A target installed by an older installer has HARNESS_VERSION but no
-# manifest. Its existing AGENTS.md is harness-created state, even though this
-# install keeps it unchanged; record it as managed from the new template so
-# later upgrades reconcile it. A fresh target's own AGENTS.md stays unmanaged.
+# manifest. Its existing AGENTS.md is inferred as harness-created state, with
+# substitutions read from the file, so later upgrades reconcile it.
 legacy = (has_manifest != "1"
           and os.path.isfile(os.path.join(root, "HARNESS_VERSION")))
 
@@ -905,47 +1274,80 @@ def infer_legacy_substitutions(path):
             values[key] = ""
     return values
 
-# Preserve the managed flag and substitutions across upgrades; on a fresh
-# install they come from the current flags.
-old_managed = managed == "1"
-old_subs = {"PROJECT_NAME": name, "PROJECT_DESCRIPTION": description,
-            "REPOSITORY_URL": repository_url}
-if has_manifest == "1" and os.path.isfile(manifest_path):
-    old_managed = bool(old_agents.get("managed", False))
-    old_subs = old_agents.get("substitutions", old_subs)
-elif legacy and os.path.isfile(os.path.join(root, "AGENTS.md")):
-    old_managed = True
-    inferred = infer_legacy_substitutions(os.path.join(root, "AGENTS.md"))
-    if inferred is not None:
-        old_subs = inferred
+legacy_subs = None
+if legacy and os.path.isfile(os.path.join(root, "AGENTS.md")):
+    legacy_subs = infer_legacy_substitutions(os.path.join(root, "AGENTS.md"))
 
-# Record the template rendered with the substitutions, not the target's edited
-# copy: it is the merge base that lets later upgrades keep those edits.
-agents_content = ""
-if old_managed:
-    template_path = os.path.join(source_root, "harness/templates/AGENTS.md")
-    if os.path.isfile(template_path):
-        agents_content = open(template_path, encoding="utf-8").read()
-        for key, placeholder in (
-            ("PROJECT_NAME", "{{PROJECT_NAME}}"),
-            ("PROJECT_DESCRIPTION", "{{PROJECT_DESCRIPTION}}"),
-            ("REPOSITORY_URL", "{{REPOSITORY_URL}}"),
-        ):
-            value = old_subs.get(key, "")
-            if value:
-                agents_content = agents_content.replace(placeholder, value)
+current_subs = {"PROJECT_NAME": name, "PROJECT_DESCRIPTION": description,
+                "REPOSITORY_URL": repository_url}
+
+def substitutions(value):
+    return value if isinstance(value, dict) else None
+
+old_agents_subs = substitutions(old_agents.get("substitutions"))
+old_harness_subs = substitutions(old_harness.get("substitutions"))
+if old_agents_subs is not None:
+    agents_subs = old_agents_subs
+elif old_harness_subs is not None:
+    agents_subs = old_harness_subs
+elif legacy_subs is not None:
+    agents_subs = legacy_subs
 else:
-    agents_path = os.path.join(root, "AGENTS.md")
-    if os.path.isfile(agents_path):
-        agents_content = open(agents_path, encoding="utf-8").read()
+    agents_subs = current_subs
+if old_harness_subs is not None:
+    harness_subs = old_harness_subs
+elif old_agents_subs is not None:
+    harness_subs = old_agents_subs
+elif legacy_subs is not None:
+    harness_subs = legacy_subs
+else:
+    harness_subs = current_subs
+
+def render_router(subs):
+    template_path = os.path.join(source_root, "harness/templates/AGENTS.md")
+    if not os.path.isfile(template_path):
+        return ""
+    content = open(template_path, encoding="utf-8").read()
+    for key, placeholder in (
+        ("PROJECT_NAME", "{{PROJECT_NAME}}"),
+        ("PROJECT_DESCRIPTION", "{{PROJECT_DESCRIPTION}}"),
+        ("REPOSITORY_URL", "{{REPOSITORY_URL}}"),
+    ):
+        value = subs.get(key, "")
+        if value:
+            content = content.replace(placeholder, value)
+    return content
+
+def existing_content(rel):
+    path = os.path.join(root, rel)
+    if os.path.isfile(path) and not os.path.islink(path):
+        return open(path, encoding="utf-8").read()
+    return ""
+
+agents_content = (render_router(agents_subs) if agents_managed == "1"
+                  else existing_content("AGENTS.md"))
+harness_content = (render_router(harness_subs) if harness_managed == "1"
+                   else existing_content("HARNESS.md"))
+config_content = (expected_config if config_managed == "1"
+                  else existing_content(".opencode/opencode.jsonc"))
 
 manifest = {
     "version": version,
+    "instructions_strategy": strategy,
     "files": files,
     "agents": {
-        "managed": old_managed,
+        "managed": agents_managed == "1",
         "content": agents_content,
-        "substitutions": old_subs,
+        "substitutions": agents_subs,
+    },
+    "harness": {
+        "managed": harness_managed == "1",
+        "content": harness_content,
+        "substitutions": harness_subs,
+    },
+    "instructions_config": {
+        "managed": config_managed == "1",
+        "content": config_content,
     },
 }
 if ancestors:
@@ -957,7 +1359,8 @@ PY
 }
 
 # Plan the upgrade: classify, merge diverged files, detect conflicts. Sets the
-# decision arrays and AGENTS_STATUS. Called before any target write.
+# decision arrays and the router/config reconciliation statuses. Called before
+# any target write.
 plan_upgrade() {
   local line path status listing
   STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/install-stage.XXXXXX") || die "cannot create a temporary directory"
@@ -984,11 +1387,63 @@ plan_upgrade() {
   if [ "$DRY_RUN" = 1 ]; then
     return 0
   fi
-  reconcile_agents_md
+
+  if [ "$INSTRUCTIONS_STRATEGY" = "merge" ]; then
+    reconcile_router_file "AGENTS.md" "agents" AGENTS_STATUS
+    if [ "$AGENTS_STATUS" = "CONFLICT" ]; then
+      if [ -z "$STRATEGY_REQUESTED" ]; then
+        if attempt_conflict_fallback; then
+          case "$HARNESS_STATUS" in
+            CONFLICT|UNMANAGEABLE)
+              CONFLICT_FILES+=("AGENTS.md" "HARNESS.md") ;;
+          esac
+          case "$INSTRUCTIONS_CONFIG_STATUS" in
+            CONFLICT|UNMANAGEABLE)
+              CONFLICT_FILES+=("AGENTS.md" "$INSTRUCTIONS_CONFIG_PATH") ;;
+          esac
+        else
+          printf 'warning: cannot fall back to HARNESS.md because HARNESS.md or %s is occupied by target-owned state\n' \
+            "$INSTRUCTIONS_CONFIG_PATH" >&2
+          CONFLICT_FILES+=("AGENTS.md")
+        fi
+      else
+        CONFLICT_FILES+=("AGENTS.md")
+      fi
+    elif [ "$AGENTS_STATUS" = "UNMANAGEABLE" ]; then
+      CONFLICT_FILES+=("AGENTS.md")
+    fi
+  else
+    reconcile_router_file "HARNESS.md" "harness" HARNESS_STATUS
+    case "$HARNESS_STATUS" in
+      CONFLICT|UNMANAGEABLE) CONFLICT_FILES+=("HARNESS.md") ;;
+    esac
+    reconcile_instructions_config INSTRUCTIONS_CONFIG_STATUS
+    case "$INSTRUCTIONS_CONFIG_STATUS" in
+      CONFLICT|UNMANAGEABLE) CONFLICT_FILES+=("$INSTRUCTIONS_CONFIG_PATH") ;;
+    esac
+  fi
 }
 
-# Write the reconciliation results: merged files, prunes, kept reports. Called
-# after the conflict check passes.
+# Apply one router reconciliation result from the staging directory.
+apply_router_result() {
+  local router=$1 status=$2
+  case "$status" in
+    RECREATE)
+      cp "$STAGE_DIR/$router" "$TARGET/$router"
+      step "recreated $router from the new template"
+      ;;
+    MERGE)
+      cp "$STAGE_DIR/$router" "$TARGET/$router"
+      step "merged $router (local edits kept, upstream template applied)"
+      ;;
+    ERROR)
+      printf 'warning: %s could not be merged; the local copy was kept\n' "$router" >&2
+      ;;
+  esac
+}
+
+# Write the reconciliation results: merged files, prunes, kept reports, and the
+# reconciled router/config. Called after the conflict check passes.
 apply_upgrade() {
   local f
   for f in ${MERGED_FILES[@]+"${MERGED_FILES[@]}"}; do
@@ -1012,19 +1467,17 @@ apply_upgrade() {
     step "pruned $f (upstream removed it; the target copy was unmodified)"
   done
   if [ -n "$AGENTS_STATUS" ]; then
-    case "$AGENTS_STATUS" in
-      RECREATE)
-        cp "$STAGE_DIR/AGENTS.md" "$TARGET/AGENTS.md"
-        step "recreated AGENTS.md from the new template"
-        ;;
-      MERGE)
-        cp "$STAGE_DIR/AGENTS.md" "$TARGET/AGENTS.md"
-        step "merged AGENTS.md (local edits kept, upstream template applied)"
-        ;;
-      ERROR)
-        printf 'warning: AGENTS.md could not be merged; the local copy was kept\n' >&2
-        ;;
-    esac
+    apply_router_result "AGENTS.md" "$AGENTS_STATUS"
+  fi
+  if [ -n "$HARNESS_STATUS" ]; then
+    apply_router_result "HARNESS.md" "$HARNESS_STATUS"
+  fi
+  if [ "$INSTRUCTIONS_CONFIG_STATUS" = "CREATE" ] \
+      || [ "$INSTRUCTIONS_CONFIG_STATUS" = "RECREATE" ] \
+      || [ "$INSTRUCTIONS_CONFIG_STATUS" = "MERGE" ]; then
+    mkdir -p "$(dirname "$TARGET/$INSTRUCTIONS_CONFIG_PATH")"
+    cp "$STAGE_DIR/instructions_config" "$TARGET/$INSTRUCTIONS_CONFIG_PATH"
+    step "$INSTRUCTIONS_CONFIG_STATUS $INSTRUCTIONS_CONFIG_PATH (registers HARNESS.md)"
   fi
 }
 
@@ -1120,17 +1573,22 @@ main() {
     dry "install harness $VERSION into $TARGET"
   fi
 
-  # Upgrade reconciliation (ADR-0017). The manifest is target-side installer
-  # state written by every install; an upgrade reads it to detect divergence.
+  # Upgrade reconciliation (ADR-0017) and strategy resolution (ADR-0018). The
+  # manifest is target-side installer state written by every install; an
+  # upgrade reads it to detect divergence and reuse the recorded strategy.
   MANIFEST_PATH="$TARGET/.harness/manifest.json"
   if [ -f "$MANIFEST_PATH" ]; then
     HAS_MANIFEST=1
     read_manifest_version \
       || die "cannot read the install manifest: $MANIFEST_PATH"
-    plan_upgrade
-    refuse_conflicts
   elif [ -e "$TARGET/HARNESS_VERSION" ]; then
     printf 'warning: no .harness/manifest.json; this target was installed by an older installer. Local edits to the portable layer cannot be detected and will be overwritten. The manifest is recorded from now on.\n' >&2
+  fi
+
+  resolve_strategy
+  if [ "$HAS_MANIFEST" = 1 ]; then
+    plan_upgrade
+    refuse_conflicts
   fi
 
   for d in $PORTABLE_DIRS; do
@@ -1147,18 +1605,25 @@ main() {
   create_skeleton_dirs
 
   for f in $STATE_FILES; do
+    [ "$f" = "AGENTS.md" ] && continue
     create_state_file "$f"
   done
+  create_target_router
+  install_instructions_config
 
   # Write the reconciliation results: merged diverged files, pruned upstream
-  # deletions, kept reports, and the reconciled AGENTS.md. Runs after the state
-  # files exist and before adaptation so configure_target_text finalises the
-  # merged skill and lock.
+  # deletions, kept reports, and the reconciled router/config. Runs after the
+  # state files exist and before adaptation so configure_target_text finalises
+  # the merged skill and lock.
   if [ "$DRY_RUN" = 0 ] && [ "$HAS_MANIFEST" = 1 ]; then
     apply_upgrade
   fi
 
-  configure_target_text "$AGENTS_CREATED"
+  if [ "$INSTRUCTIONS_STRATEGY" = "independent" ]; then
+    configure_target_text "HARNESS.md" "$HARNESS_CREATED"
+  else
+    configure_target_text "AGENTS.md" "$AGENTS_CREATED"
+  fi
 
   if [ "$DRY_RUN" = 0 ]; then
     keep_list=""
@@ -1170,7 +1635,9 @@ main() {
         : > "$keep_list"
       fi
     fi
-    record_manifest "$AGENTS_CREATED" "$PROJECT_NAME" "$PROJECT_DESCRIPTION" "$REPOSITORY_URL" "$VERSION" "$keep_list" \
+    record_manifest "$INSTRUCTIONS_STRATEGY" "$FINAL_AGENTS_MANAGED" \
+      "$FINAL_HARNESS_MANAGED" "$FINAL_CONFIG_MANAGED" \
+      "$PROJECT_NAME" "$PROJECT_DESCRIPTION" "$REPOSITORY_URL" "$VERSION" "$keep_list" \
       || die "cannot write the install manifest: $MANIFEST_PATH"
   fi
 
@@ -1215,6 +1682,13 @@ while [ $# -gt 0 ]; do
     --repository-url)
       [ $# -ge 2 ] || usage_error "--repository-url needs a value"
       REPOSITORY_URL=$2; shift 2 ;;
+    --instructions-strategy)
+      [ $# -ge 2 ] || usage_error "--instructions-strategy needs merge or independent"
+      case "$2" in
+        merge|independent) ;;
+        *) usage_error "--instructions-strategy must be merge or independent" ;;
+      esac
+      STRATEGY_REQUESTED=$2; shift 2 ;;
     --force)    FORCE=1; shift ;;
     --dry-run)  DRY_RUN=1; shift ;;
     --help|-h)  usage; exit 0 ;;
